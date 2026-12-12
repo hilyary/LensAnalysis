@@ -8,6 +8,7 @@ import platform
 import threading
 import tempfile
 import lzma
+import hashlib
 from pathlib import Path
 from typing import Dict, List, Any, Optional
 from datetime import datetime
@@ -17,6 +18,8 @@ from backend.plugin_registry import PLUGIN_MAP, normalize_plugin_id
 from backend.cache_paths import resolve_volatility_cache_dir
 
 logger = logging.getLogger(__name__)
+
+_GENERATED_FILE_LOCK = threading.Lock()
 
 VOL_LAUNCHER_CODE = (
     "import sys; sys.argv[0]='vol.py'; "
@@ -73,15 +76,251 @@ except Exception:
 '''
 
 
-def _ensure_compat_plugin(patches_dir: Path) -> None:
-    patch_file = patches_dir / 'lens_lime_boundary.py'
+LENS_KERNEL_BASE_PLUGIN_CODE = r'''\
+import struct
+
+from volatility3.framework import interfaces, renderers
+from volatility3.framework.configuration import requirements
+from volatility3.framework.constants import windows as windows_constants
+from volatility3.framework.symbols.windows import pdbutil
+
+
+class KernelBase(interfaces.plugins.PluginInterface):
+    _required_framework_version = (2, 0, 0)
+
+    @classmethod
+    def get_requirements(cls):
+        return [
+            requirements.TranslationLayerRequirement(
+                name="primary",
+                description="Memory layer for the kernel",
+                architectures=["Intel32", "Intel64"],
+            )
+        ]
+
+    @staticmethod
+    def _full_class_name(obj):
+        cls = obj.__class__
+        return f"{cls.__module__}.{cls.__name__}"
+
+    @staticmethod
+    def _pe_info(layer, base):
+        head = layer.read(base, 0x1000)
+        if head[:2] != b"MZ":
+            return None
+        e_lfanew = struct.unpack_from("<I", head, 0x3C)[0]
+        if head[e_lfanew : e_lfanew + 4] != b"PE\x00\x00":
+            return None
+        opt = e_lfanew + 24
+        magic = struct.unpack_from("<H", head, opt)[0]
+        if magic == 0x20B:
+            image_base = struct.unpack_from("<Q", head, opt + 24)[0]
+            debug_off = opt + 112 + 6 * 8
+        elif magic == 0x10B:
+            image_base = struct.unpack_from("<I", head, opt + 28)[0]
+            debug_off = opt + 96 + 6 * 8
+        else:
+            return None
+        size_of_image = struct.unpack_from("<I", head, opt + 56)[0]
+        debug_rva, debug_size = struct.unpack_from("<II", head, debug_off)
+        pdb_name = ""
+        if debug_rva and debug_size and debug_size >= 28:
+            data = layer.read(base + debug_rva, debug_size)
+            for i in range(debug_size // 28):
+                off = i * 28
+                typ = struct.unpack_from("<I", data, off + 12)[0]
+                size = struct.unpack_from("<I", data, off + 16)[0]
+                addr = struct.unpack_from("<I", data, off + 20)[0]
+                if typ == 2 and size:
+                    codeview = layer.read(base + addr, min(size, 512))
+                    if codeview[:4] == b"RSDS":
+                        pdb_name = codeview[24:].split(b"\x00")[0].decode(
+                            "latin-1", "replace"
+                        )
+                        pdb_name = pdb_name.replace("\\", "/").rsplit("/", 1)[-1]
+                        break
+        return image_base, size_of_image, pdb_name
+
+    def _generator(self):
+        layer = self.context.layers[self.config["primary"]]
+        page_map_offset = layer.config.get("page_map_offset", 0)
+        memory_layer_name = layer.config.get("memory_layer", "")
+        memory_location = ""
+        memory_layer_class = ""
+        if memory_layer_name:
+            memory_layer = self.context.layers[memory_layer_name]
+            memory_location = memory_layer.config.get("location", "")
+            memory_layer_class = self._full_class_name(memory_layer)
+        layer_class = self._full_class_name(layer)
+
+        pdb_names = [
+            (name + ".pdb").encode("utf-8")
+            for name in windows_constants.KERNEL_MODULE_NAMES
+        ]
+        pdb_name_set = {name.decode("utf-8") for name in pdb_names}
+        best_by_pdb = {}
+        start = None
+        if getattr(layer, "bits_per_register", 0) == 64:
+            start = 0x1F0 << 39
+        for result in pdbutil.PDBUtility.pdbname_scan(
+            self.context,
+            layer.name,
+            layer.page_size,
+            pdb_names,
+            start=start,
+        ):
+            mz = result.get("mz_offset") or 0
+            if not mz:
+                continue
+            try:
+                info = self._pe_info(layer, mz)
+            except Exception:
+                info = None
+            if not info:
+                continue
+            image_base, size_of_image, pdb_name = info
+            if pdb_name not in pdb_name_set:
+                continue
+            if size_of_image < 0x100000:
+                continue
+            current = best_by_pdb.get(pdb_name)
+            if current is None or size_of_image > current[1]:
+                best_by_pdb[pdb_name] = (mz, size_of_image, image_base)
+
+        for pdb_name, (mz, size_of_image, image_base) in sorted(best_by_pdb.items()):
+            yield (
+                0,
+                (
+                    hex(mz),
+                    hex(size_of_image),
+                    hex(image_base),
+                    hex(page_map_offset)
+                    if isinstance(page_map_offset, int)
+                    else str(page_map_offset),
+                    memory_location,
+                    layer_class,
+                    memory_layer_class,
+                    pdb_name,
+                ),
+            )
+
+    def run(self):
+        return renderers.TreeGrid(
+            [
+                ("KernelBase", str),
+                ("SizeOfImage", str),
+                ("ImageBase", str),
+                ("DTB", str),
+                ("MemoryLocation", str),
+                ("LayerClass", str),
+                ("MemoryLayerClass", str),
+                ("PDB", str),
+            ],
+            self._generator(),
+        )
+'''
+
+LENS_PDBSCAN_FIX_CODE = '''\
+import contextlib
+
+from volatility3.framework import constants, exceptions
+from volatility3.framework.automagic import pdbscan
+from volatility3.framework.symbols.windows import pdbutil
+
+
+def _lens_check_kernel_offset(self, context, vlayer, address, progress_callback=None):
     try:
-        patches_dir.mkdir(parents=True, exist_ok=True)
-        if not patch_file.exists() or patch_file.read_text(encoding='utf-8') != VOL_COMPAT_PLUGIN_CODE:
-            patch_file.write_text(VOL_COMPAT_PLUGIN_CODE, encoding='utf-8')
-            logger.info(f"已更新 Volatility 兼容补丁: {patch_file}")
-    except OSError as e:
-        logger.warning(f"写入 Volatility 兼容补丁失败: {e}")
+        valid_kernel = None
+        kernel_pdb_names = [
+            bytes(name + ".pdb", "utf-8")
+            for name in constants.windows.KERNEL_MODULE_NAMES
+        ]
+        with contextlib.suppress(exceptions.InvalidAddressException):
+            if vlayer.read(address, 0x2) == b"MZ":
+                res = list(
+                    pdbutil.PDBUtility.pdbname_scan(
+                        ctx=context,
+                        layer_name=vlayer.name,
+                        page_size=vlayer.page_size,
+                        pdb_names=kernel_pdb_names,
+                        progress_callback=progress_callback,
+                        start=address,
+                        end=address + self.max_pdb_size,
+                    )
+                )
+                for candidate in res:
+                    if candidate.get("mz_offset") == address:
+                        valid_kernel = (vlayer.name, address, candidate)
+                        break
+        return valid_kernel
+    except Exception:
+        if _original is not None:
+            return _original(self, context, vlayer, address, progress_callback)
+        raise
+
+
+_original = getattr(pdbscan.KernelPDBScanner, "check_kernel_offset", None)
+if _original is not None and not getattr(_original, "_lens_mz_owner_fix", False):
+    _lens_check_kernel_offset._lens_mz_owner_fix = True
+    pdbscan.KernelPDBScanner.check_kernel_offset = _lens_check_kernel_offset
+'''
+
+
+def _write_generated_file_if_needed(
+    path: Path, content: str, version: str
+) -> None:
+    marker = path.with_name(f'.{path.name}.sha256')
+    code_hash = hashlib.sha256(content.encode('utf-8')).hexdigest()
+    expected = f'{version}:{code_hash}'
+    with _GENERATED_FILE_LOCK:
+        try:
+            if path.is_file() and marker.is_file():
+                try:
+                    if marker.read_text(encoding='utf-8').strip() == expected:
+                        logger.debug(f"运行时补丁已是最新，跳过: {path}")
+                        return
+                except OSError:
+                    pass
+
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = path.with_name(
+                f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            )
+            tmp_path.write_text(content, encoding='utf-8')
+            os.replace(str(tmp_path), str(path))
+
+            tmp_marker = marker.with_name(
+                f"{marker.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            )
+            tmp_marker.write_text(expected + '\n', encoding='utf-8')
+            os.replace(str(tmp_marker), str(marker))
+            logger.info(f"已更新运行时补丁: {path}")
+        except OSError as e:
+            logger.warning(f"写入运行时补丁失败 {path}: {e}")
+
+
+def _ensure_compat_plugin(patches_dir: Path) -> None:
+    _write_generated_file_if_needed(
+        patches_dir / 'lens_lime_boundary.py',
+        VOL_COMPAT_PLUGIN_CODE,
+        'lime-boundary-v1',
+    )
+
+
+def _ensure_pdbscan_fix_plugin(patches_dir: Path) -> None:
+    _write_generated_file_if_needed(
+        patches_dir / 'lens_pdbscan_fix.py',
+        LENS_PDBSCAN_FIX_CODE,
+        'pdbscan-mz-owner-v1',
+    )
+
+
+def _ensure_kernel_base_plugin(plugins_dir: Path) -> None:
+    _write_generated_file_if_needed(
+        plugins_dir / 'lens_kernel_base.py',
+        LENS_KERNEL_BASE_PLUGIN_CODE,
+        'kernel-base-v1',
+    )
 
 
 def is_packaged_runtime() -> bool:
@@ -174,6 +413,9 @@ class VolatilityWrapper:
 
     _export_locks_guard = threading.Lock()
     _export_locks: Dict[str, threading.Lock] = {}
+    _kernel_config_cache: Dict[str, str] = {}
+    _kernel_config_failures: set = set()
+    _kernel_config_guard = threading.Lock()
 
     def __init__(self, image_path: str, os_type: str = None, python_path: str = None, symbols_dir: str = None, cache_path: str = None):
         self.image_path = image_path
@@ -208,6 +450,8 @@ class VolatilityWrapper:
         self._plugins_dir = self._get_plugins_dir()
         self._patches_dir = self._plugins_dir.parent / 'patches'
         _ensure_compat_plugin(self._patches_dir)
+        _ensure_pdbscan_fix_plugin(self._patches_dir)
+        _ensure_kernel_base_plugin(self._plugins_dir)
 
         config = self._load_config()
         settings = config.get('settings', {})
@@ -1329,7 +1573,7 @@ class VolatilityWrapper:
             message = f'{message}\n\n{detail[-2000:]}'
         return [{'_error': error_type, '_message': message}]
 
-    def _run_volatility(self, plugin_name: str, extra_args: List[str] = None, use_custom_plugins: bool = True, use_symbols: bool = True, symbol_file_path: str = None) -> List[Dict]:
+    def _run_volatility(self, plugin_name: str, extra_args: List[str] = None, use_custom_plugins: bool = True, use_symbols: bool = True, symbol_file_path: str = None, config_path: Optional[str] = None) -> List[Dict]:
         try:
             vol_path = self._vol_path
 
@@ -1343,14 +1587,19 @@ class VolatilityWrapper:
 
             needs_custom_plugins = (
                 'pypykatz_plugin.PypykatzPlugin' in plugin_name or
-                'pypykatz' in plugin_name
+                'pypykatz' in plugin_name or
+                'lens_kernel_base' in plugin_name
             )
 
             if vol_path:
-                cmd = [
-                    vol_path,
-                    '-f', self.image_path,
-                ]
+                if config_path:
+                    cmd = [vol_path, '-c', str(config_path)]
+                    logger.info(f"使用内核基址配置文件: {config_path}")
+                else:
+                    cmd = [
+                        vol_path,
+                        '-f', self.image_path,
+                    ]
                 logger.info(f"使用 vol 命令: {vol_path}")
             else:
                 python_exe = self._get_execution_python()
@@ -1361,10 +1610,17 @@ class VolatilityWrapper:
                         'Python 解释器。请安装 Volatility 3 '
                         '(pip install volatility3==2.27.0)，或在设置中指定 vol 路径。',
                     )
-                cmd = [
-                    python_exe, '-c', VOL_LAUNCHER_CODE,
-                    '-f', self.image_path,
-                ]
+                if config_path:
+                    cmd = [
+                        python_exe, '-c', VOL_LAUNCHER_CODE,
+                        '-c', str(config_path),
+                    ]
+                    logger.info(f"使用内核基址配置文件: {config_path}")
+                else:
+                    cmd = [
+                        python_exe, '-c', VOL_LAUNCHER_CODE,
+                        '-f', self.image_path,
+                    ]
                 logger.info(f"使用解释器直接调用 vol3: {python_exe}")
 
             if self._cache_path:
@@ -1392,6 +1648,8 @@ class VolatilityWrapper:
                 logger.info(f"使用指定符号表目录: {symbol_dir}")
             elif not use_symbols:
                 logger.info("插件不需要符号表")
+            elif config_path:
+                logger.info("使用内核基址配置中的符号表")
             else:
                 logger.info(f"使用 Volatility 自动符号表下载（首次尝试）")
 
@@ -1649,6 +1907,254 @@ class VolatilityWrapper:
                     logger.error(f"重试失败: {retry_error}")
 
             return self._execution_failure_result(plugin_name, error_str)
+
+    def _detect_windows_kernel_base(self) -> Optional[List[Dict[str, Any]]]:
+        try:
+            rows = self._run_volatility(
+                'lens_kernel_base.KernelBase',
+                [],
+                use_custom_plugins=True,
+                use_symbols=False,
+            )
+        except Exception as e:
+            logger.warning(f"内核基址检测插件执行失败: {e}")
+            return None
+        if not rows:
+            logger.warning("内核基址检测插件未返回结果")
+            return None
+        valid = [
+            row for row in rows
+            if isinstance(row, dict)
+            and not row.get('_error')
+            and row.get('kernel_base')
+        ]
+        if not valid:
+            for row in rows:
+                if isinstance(row, dict) and row.get('_error'):
+                    logger.warning(
+                        f"内核基址检测失败: {row.get('_message') or row.get('_error')}"
+                    )
+                    break
+            return None
+        return valid
+
+    @staticmethod
+    def _build_windows_kernel_config(
+        row: Dict[str, Any], symbol_path: Path
+    ) -> Optional[Dict[str, Any]]:
+        try:
+            kernel_base = int(str(row.get('kernel_base', '')), 16)
+            dtb = int(str(row.get('dtb', '')), 16)
+        except (TypeError, ValueError):
+            return None
+        if kernel_base <= 0 or dtb <= 0:
+            return None
+
+        memory_location = str(row.get('memory_location') or '').strip()
+        memory_layer_class = str(row.get('memory_layer_class') or '').strip()
+        layer_class = str(row.get('layer_class') or '').strip()
+        if not memory_location or not memory_layer_class or not layer_class:
+            return None
+
+        if not memory_layer_class.endswith('.FileLayer'):
+            logger.info(
+                f"当前内存层不是 FileLayer，跳过内核基址自动校正: {memory_layer_class}"
+            )
+            return None
+        if not (
+            layer_class.endswith('.WindowsIntel32e')
+            or layer_class.endswith('.WindowsIntel')
+        ):
+            logger.info(
+                f"当前虚拟层不是 Windows Intel 层，跳过内核基址自动校正: {layer_class}"
+            )
+            return None
+
+        if not memory_location.startswith('file://'):
+            try:
+                memory_location = Path(memory_location).resolve().as_uri()
+            except (OSError, ValueError):
+                return None
+
+        try:
+            isf_url = symbol_path.resolve().as_uri()
+        except (OSError, ValueError):
+            return None
+
+        return {
+            'kernel.class': 'volatility3.framework.contexts.Module',
+            'kernel.layer_name.class': layer_class,
+            'kernel.layer_name.kernel_virtual_offset': kernel_base,
+            'kernel.layer_name.memory_layer.class': memory_layer_class,
+            'kernel.layer_name.memory_layer.location': memory_location,
+            'kernel.layer_name.page_map_offset': dtb,
+            'kernel.layer_name.swap_layers': True,
+            'kernel.layer_name.swap_layers.number_of_elements': 0,
+            'kernel.offset': kernel_base,
+            'kernel.symbol_table_name.class': (
+                'volatility3.framework.symbols.windows.WindowsKernelIntermedSymbols'
+            ),
+            'kernel.symbol_table_name.isf_url': isf_url,
+            'kernel.symbol_table_name.symbol_mask': 0,
+        }
+
+    def _verify_windows_kernel_config(
+        self, config_path: Path, expected_base: str
+    ) -> bool:
+        try:
+            rows = self._run_volatility(
+                'windows.info.Info',
+                [],
+                use_custom_plugins=False,
+                use_symbols=True,
+                symbol_file_path=None,
+                config_path=str(config_path),
+            )
+        except Exception as e:
+            logger.warning(f"内核基址配置验证失败: {e}")
+            return False
+        if not rows:
+            return False
+
+        info = {
+            str(row.get('variable', '')).strip(): str(row.get('value', '')).strip()
+            for row in rows
+            if isinstance(row, dict)
+        }
+        actual_base = info.get('Kernel Base', '').strip().lower()
+        if actual_base != str(expected_base).strip().lower():
+            logger.warning(
+                f"内核基址配置验证失败: 期望 {expected_base}, 实际 {actual_base or 'N/A'}"
+            )
+            return False
+        try:
+            cpu_count = int(info.get('KeNumberProcessors', '0') or 0)
+        except ValueError:
+            cpu_count = 0
+        if cpu_count <= 0:
+            logger.warning(
+                "内核基址配置验证失败: KeNumberProcessors="
+                f"{info.get('KeNumberProcessors')}"
+            )
+            return False
+        return True
+
+    def _get_windows_kernel_config(
+        self, symbol_file_path: Optional[str]
+    ) -> Optional[Path]:
+        if not symbol_file_path:
+            return None
+        symbol_path = Path(str(symbol_file_path))
+        try:
+            if not symbol_path.is_file():
+                return None
+            image_stat = os.stat(self.image_path)
+            symbol_stat = symbol_path.stat()
+        except OSError:
+            return None
+
+        import hashlib
+        key_src = '|'.join([
+            'kernel-base-v1',
+            os.path.abspath(self.image_path),
+            str(image_stat.st_mtime_ns),
+            str(image_stat.st_size),
+            str(symbol_path.resolve()),
+            str(symbol_stat.st_mtime_ns),
+            str(symbol_stat.st_size),
+        ])
+        key = hashlib.sha256(key_src.encode('utf-8')).hexdigest()[:20]
+
+        with self._kernel_config_guard:
+            cached = self._kernel_config_cache.get(key)
+            if cached and Path(cached).is_file():
+                return Path(cached)
+            if key in self._kernel_config_failures:
+                return None
+
+        cache_dir = Path(self._plugins_dir).parent / 'cache' / 'kernel_configs'
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            cache_dir = Path(tempfile.gettempdir()) / 'lensanalysis_kernel_configs'
+            try:
+                cache_dir.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                return None
+        config_path = cache_dir / f'{key}.json'
+
+        if config_path.is_file():
+            try:
+                cached_config = json.loads(
+                    config_path.read_text(encoding='utf-8')
+                )
+                if (
+                    cached_config.get('kernel.offset')
+                    and cached_config.get('kernel.layer_name.kernel_virtual_offset')
+                ):
+                    logger.info("已检测到内核基址配置缓存，跳过重复检测")
+                    with self._kernel_config_guard:
+                        self._kernel_config_cache[key] = str(config_path)
+                    return config_path
+                logger.info("内核基址配置缓存不完整，将重新生成")
+            except (OSError, ValueError) as e:
+                logger.warning(f"内核基址配置缓存无效，将重新生成: {e}")
+
+        logger.info("检测到 Windows 镜像，正在校验 Volatility 内核基址...")
+        base_rows = self._detect_windows_kernel_base()
+        if not base_rows:
+            with self._kernel_config_guard:
+                self._kernel_config_failures.add(key)
+            return None
+
+        expected_pdb = symbol_path.parent.name.lower()
+        selected = None
+        for row in base_rows:
+            pdb = str(row.get('pdb') or '').strip().lower()
+            if pdb and pdb == expected_pdb:
+                selected = row
+                break
+        if selected is None:
+            selected = base_rows[0]
+
+        config = self._build_windows_kernel_config(selected, symbol_path)
+        if not config:
+            with self._kernel_config_guard:
+                self._kernel_config_failures.add(key)
+            return None
+
+        try:
+            tmp_path = config_path.with_name(
+                f"{config_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            )
+            tmp_path.write_text(
+                json.dumps(config, ensure_ascii=False, indent=2),
+                encoding='utf-8',
+            )
+            os.replace(str(tmp_path), str(config_path))
+        except OSError as e:
+            logger.warning(f"写入内核基址配置失败: {e}")
+            with self._kernel_config_guard:
+                self._kernel_config_failures.add(key)
+            return None
+
+        expected_base = str(selected.get('kernel_base', '')).strip()
+        if not self._verify_windows_kernel_config(config_path, expected_base):
+            try:
+                config_path.unlink()
+            except OSError:
+                pass
+            with self._kernel_config_guard:
+                self._kernel_config_failures.add(key)
+            return None
+
+        logger.info(
+            f"Windows 内核基址校正完成: {expected_base} "
+            f"(DTB={selected.get('dtb')}, PDB={selected.get('pdb')})"
+        )
+        with self._kernel_config_guard:
+            self._kernel_config_cache[key] = str(config_path)
+        return config_path
 
     def _get_symbol_error_message(self, plugin_name: str) -> str:
         if 'linux' in plugin_name.lower() or '.mac' in plugin_name.lower():
@@ -2126,6 +2632,20 @@ class VolatilityWrapper:
 
     def _parse_plugin_result(self, plugin_name: str, parts: List[str]) -> Optional[Dict]:
 
+        if 'lens_kernel_base' in plugin_name:
+            if len(parts) >= 8 and str(parts[0]).strip().lower().startswith('0x'):
+                return {
+                    'kernel_base': str(parts[0]).strip(),
+                    'size_of_image': str(parts[1]).strip(),
+                    'image_base': str(parts[2]).strip(),
+                    'dtb': str(parts[3]).strip(),
+                    'memory_location': str(parts[4]).strip(),
+                    'layer_class': str(parts[5]).strip(),
+                    'memory_layer_class': str(parts[6]).strip(),
+                    'pdb': str(parts[7]).strip(),
+                }
+            return None
+
         if 'banner' in plugin_name.lower():
             if len(parts) >= 2:
                 return {
@@ -2479,6 +2999,10 @@ class VolatilityWrapper:
                 masterkey_sha1 = str(parts[7]) if len(parts) > 7 else ''
                 key_guid = str(parts[8]) if len(parts) > 8 else ''
                 password = str(parts[9]) if len(parts) > 9 else ''
+
+                if credtype.lower() != 'dpapi' and not password and key_guid:
+                    password = key_guid
+                    key_guid = ''
 
                 header_keywords = ['credtype', 'domainname', 'username', 'nthash', 'lmhash', 'shahash',
                                    'masterkey', 'password', 'key_guid']
@@ -4403,7 +4927,47 @@ class VolatilityWrapper:
         if plugin_id == 'eventlog' and not any('--pattern' in str(arg) for arg in extra_args):
             extra_args.extend(['--pattern', r'\.(evt|evtx)$'])
 
-        results = self._run_volatility(volatility_plugin, extra_args, symbol_file_path=symbol_file_path)
+        config_path = None
+        if self._detected_os == 'Windows' and symbol_file_path:
+            try:
+                config_path = self._get_windows_kernel_config(symbol_file_path)
+            except Exception as e:
+                logger.warning(f"内核基址校验失败，回退默认流程: {e}")
+                config_path = None
+
+        results = self._run_volatility(
+            volatility_plugin,
+            extra_args,
+            symbol_file_path=symbol_file_path,
+            config_path=str(config_path) if config_path else None,
+        )
+
+        if config_path and isinstance(results, list) and results and isinstance(results[0], dict):
+            config_error = results[0].get('_error')
+            if config_error in ('symbol_not_found', 'volatility_error', 'output_encoding_error'):
+                logger.info(
+                    f"使用内核基址配置执行 {plugin_id} 失败({config_error})，"
+                    "回退默认 Volatility 流程重试"
+                )
+                fallback_results = self._run_volatility(
+                    volatility_plugin,
+                    extra_args,
+                    symbol_file_path=symbol_file_path,
+                    config_path=None,
+                )
+                fallback_error = (
+                    fallback_results[0].get('_error')
+                    if isinstance(fallback_results, list)
+                    and fallback_results
+                    and isinstance(fallback_results[0], dict)
+                    else None
+                )
+                if fallback_results and not fallback_error:
+                    results = fallback_results
+                    config_path = None
+                    logger.info("默认流程重试成功")
+                else:
+                    results = fallback_results or results
 
         info_msg = None
         pypykatz_available = False
@@ -4469,7 +5033,8 @@ class VolatilityWrapper:
                     pypykatz_results = self._run_volatility(
                         'pypykatz_plugin.PypykatzPlugin',
                         [],
-                        symbol_file_path=symbol_file_path
+                        symbol_file_path=symbol_file_path,
+                        config_path=str(config_path) if config_path else None,
                     )
 
                     if pypykatz_results and not (isinstance(pypykatz_results, list) and pypykatz_results and pypykatz_results[0].get('_error')):
@@ -4504,6 +5069,13 @@ class VolatilityWrapper:
                     item['plaintext_password'] = ''
                 info_msg = "提示：安装 pypykatz 后可自动提取明文密码 (pip install pypykatz)"
 
+        if plugin_id == 'hashdump' and not results:
+            info_msg = (
+                "hashdump 执行完成，但 Volatility 只输出了表头，没有返回任何哈希记录。"
+                "常见原因是镜像不完整/被截断，或无法从 SYSTEM/SAM hive 解出 Hbootkey；"
+                "这与 pypykatz 依赖无关。"
+            )
+
         result_dict = {
             'plugin': plugin_id,
             'plugin_full_name': volatility_plugin,
@@ -4515,7 +5087,7 @@ class VolatilityWrapper:
         if info_msg:
             result_dict['_info'] = info_msg
 
-        if plugin_id == 'hashdump' and not pypykatz_available:
+        if plugin_id == 'hashdump' and results and not pypykatz_available:
             result_dict['_suggest_install'] = 'pypykatz'
 
         return result_dict

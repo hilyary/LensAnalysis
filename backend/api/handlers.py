@@ -41,6 +41,7 @@ class APIHandler:
     _CACHE_FINGERPRINT_VERSION = b'lens-cache-fingerprint-v1'
     _CACHE_FINGERPRINT_CHUNKS = 64
     _CACHE_FINGERPRINT_CHUNK_SIZE = 128 * 1024
+    _WINDOWS_CACHE_FIX_VERSION = 'kernel_base_fix_v1'
 
     @staticmethod
     def _get_clean_python_env() -> Dict[str, str]:
@@ -65,6 +66,7 @@ class APIHandler:
         self._last_banner_scan_completed = False
         self._active_analysis_wrappers = {}
         self._active_analysis_lock = threading.Lock()
+        self._cache_schema_lock = threading.Lock()
         self._active_extractions = set()
         self._active_extractions_lock = threading.Lock()
         self._ai_task_context = threading.local()
@@ -5369,6 +5371,8 @@ class APIHandler:
                     'loaded_at': cached_info.get('loaded_at', datetime.now().isoformat())
                 }
 
+                self._ensure_cache_schema()
+
                 if ('linux' in os_type_lower or 'mac' in os_type_lower) and banner:
                     kernel_version = self._extract_kernel_version(banner, os_type_lower)
                     if kernel_version:
@@ -5535,6 +5539,8 @@ class APIHandler:
                 'banner': banner,
                 'loaded_at': datetime.now().isoformat()
             }
+
+            self._ensure_cache_schema()
 
             current_windows_pdb = {}
             if 'windows' in os_type_lower:
@@ -6251,6 +6257,8 @@ except Exception as e:
                     'message': '请先加载内存镜像'
                 }
 
+            self._ensure_cache_schema()
+
             requested_plugin_id = plugin_id
             plugin_id = self.normalize_plugin_id(plugin_id)
             if plugin_id != requested_plugin_id:
@@ -6286,6 +6294,16 @@ except Exception as e:
             filescan_cache_plugins = {'filescan', 'eventlog'}
             netscan_cache_plugins = {'netscan'}
             pagecache_cache_plugins = {'linux_pagecache_files'}
+            hashdump_cache_plugins = {'hashdump'}
+            windows_os = self._is_windows_image()
+            windows_cache_fix_version = self._WINDOWS_CACHE_FIX_VERSION
+            if (
+                cached_result
+                and windows_os
+                and cached_result.get('_kernel_base_fix_version') != windows_cache_fix_version
+            ):
+                logger.info("忽略旧版 Windows 缓存，将重新执行以应用内核基址校正")
+                cached_result = None
             if cached_result:
                 if plugin_id in filescan_cache_plugins and cached_result.get('_cache_format_version') != 'filescan_utf8_json_v1':
                     logger.info(f"忽略旧版 {plugin_id} 缓存，将重新执行以避免 Windows 文本编码导致的半截结果")
@@ -6293,6 +6311,8 @@ except Exception as e:
                     logger.info("忽略旧版 netscan 缓存，将重新执行以支持 netstat 后备解析")
                 elif plugin_id in pagecache_cache_plugins and cached_result.get('_cache_format_version') != 'pagecache_full_tree_v2':
                     logger.info("忽略旧版 pagecache 缓存，将重新执行以恢复完整的 rootfs 目录树并去掉表头行")
+                elif plugin_id in hashdump_cache_plugins and cached_result.get('_cache_format_version') != 'hashdump_no_false_dep_v1':
+                    logger.info("忽略旧版 hashdump 缓存，将重新执行以避免空结果误报依赖缺失")
                 else:
                     logger.info(f"从缓存加载结果: {plugin_id}")
                     self.analysis_tasks[task_id]['status'] = 'completed'
@@ -6411,6 +6431,11 @@ except Exception as e:
                         '这不一定表示系统没有联网，也可能是该系统版本/采集时机下 netscan 无法可靠恢复网络对象。'
                     )
 
+            if plugin_id in hashdump_cache_plugins:
+                result['_cache_format_version'] = 'hashdump_no_false_dep_v1'
+            if windows_os:
+                result['_kernel_base_fix_version'] = windows_cache_fix_version
+
             self._save_to_cache_file(cache_key, result)
 
             self.analysis_tasks[task_id]['status'] = 'completed'
@@ -6444,6 +6469,11 @@ except Exception as e:
         frontend_task_id: str = ''
     ) -> Dict[str, Any]:
         try:
+            if not self.current_image:
+                return {'status': 'error', 'message': '请先加载内存镜像'}
+
+            self._ensure_cache_schema()
+
             offset = max(0, int(offset or 0))
             limit = max(1, min(int(limit or 200), 500))
             keyword = str(keyword or '').strip()
@@ -6452,6 +6482,12 @@ except Exception as e:
             source_file = f'{cache_key}.json'
 
             cached = self._load_from_cache_file(cache_key)
+            if (
+                cached
+                and self._is_windows_image()
+                and cached.get('_kernel_base_fix_version') != self._WINDOWS_CACHE_FIX_VERSION
+            ):
+                cached = None
             if cached:
                 rows = cached.get('results') if isinstance(cached, dict) else []
                 rows = rows or []
@@ -7765,6 +7801,73 @@ except Exception as e:
                 'message': str(e)
             }
 
+    def _is_windows_image(self) -> bool:
+        if not self.current_image:
+            return False
+        os_type = str(self.current_image.get('os_type') or '').lower()
+        if os_type.startswith('windows'):
+            return True
+        symbol_file = str(self.current_image.get('symbol_file') or '').lower()
+        return 'ntkrnl' in symbol_file or '.pdb' in symbol_file
+
+    def _ensure_cache_schema(self) -> None:
+        if not self._is_windows_image():
+            return
+        with self._cache_schema_lock:
+            self._ensure_cache_schema_locked()
+
+    def _ensure_cache_schema_locked(self) -> None:
+        cache_dir = self._get_image_cache_dir()
+        version = self._WINDOWS_CACHE_FIX_VERSION
+        marker = cache_dir / '.kernel_base_fix_version'
+        try:
+            if marker.is_file() and marker.read_text(encoding='utf-8').strip() == version:
+                return
+        except OSError:
+            pass
+
+        stale_dir = cache_dir / (
+            f'.stale_{version}_{datetime.now().strftime("%Y%m%d%H%M%S")}'
+        )
+        moved = 0
+        try:
+            stale_dir.mkdir(parents=True, exist_ok=True)
+            preserve = {'project_info.json', 'ai_chat_history.json'}
+            for cache_file in cache_dir.glob('*.json'):
+                if cache_file.name in preserve:
+                    continue
+                if cache_file.name == 'cache_index.json':
+                    continue
+                try:
+                    os.replace(str(cache_file), str(stale_dir / cache_file.name))
+                    moved += 1
+                except OSError:
+                    try:
+                        cache_file.unlink()
+                        moved += 1
+                    except OSError:
+                        pass
+
+            try:
+                (cache_dir / 'cache_index.json').unlink()
+            except OSError:
+                pass
+            self._flag_search_cache = {}
+            marker.write_text(version + '\n', encoding='utf-8')
+
+            if moved:
+                logger.info(
+                    f"已自动失效旧版 Windows 插件缓存 {moved} 个文件"
+                    f"（已移至 {stale_dir.name}）"
+                )
+            else:
+                try:
+                    stale_dir.rmdir()
+                except OSError:
+                    pass
+        except OSError as e:
+            logger.warning(f"自动失效旧版 Windows 插件缓存失败: {e}")
+
     def _internal_cache_files(self) -> set:
         return {
             'project_info.json',
@@ -7962,6 +8065,8 @@ except Exception as e:
         if not plugin_id:
             return {'status': 'error', 'message': '缺少 plugin_id'}
 
+        self._ensure_cache_schema()
+
         cache_dir = self._get_image_cache_dir()
         if plugin_id.startswith('flag_search_'):
             cache_file = cache_dir / 'flag_search_cache.json'
@@ -8122,6 +8227,8 @@ except Exception as e:
                     'status': 'error',
                     'message': '请先加载内存镜像'
                 }
+
+            self._ensure_cache_schema()
 
             if not include_results:
                 plugins = self._get_cache_index_plugins()
@@ -10860,7 +10967,7 @@ if __name__ == '__main__':
         try:
             from backend import __version__ as current_version
         except ImportError:
-            current_version = '1.1.1'
+            current_version = '1.1.2'
 
         gitee_owner = 'hilyary'
         gitee_repo = 'LensAnalysis-project'
